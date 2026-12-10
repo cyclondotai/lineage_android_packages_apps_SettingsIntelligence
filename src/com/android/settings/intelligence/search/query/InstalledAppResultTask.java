@@ -83,21 +83,22 @@ public class InstalledAppResultTask extends SearchQueryTask.QueryWorker {
                 // Disabled by something other than user, skip.
                 continue;
             }
-            try {
-                ModuleInfo moduleInfo = mPackageManager.getModuleInfo(info.packageName, 0);
-                if(moduleInfo.isHidden()) {
-                    // The app is hidden, skip
-                    continue;
-                }
-            } catch (PackageManager.NameNotFoundException e) {
-                // this should not happen here
-                continue;
-            }
-
             final CharSequence label = info.loadLabel(mPackageManager);
             final int wordDiff = SearchQueryUtils.getWordDifference(label.toString(), mQuery);
             if (wordDiff == SearchQueryUtils.NAME_NO_MATCH) {
                 continue;
+            }
+
+            // Only matching apps reach this binder call. getModuleInfo() throws for every
+            // package that is not a Mainline module, which is every ordinary app: those are
+            // shown. Only hidden modules are skipped.
+            try {
+                final ModuleInfo moduleInfo = mPackageManager.getModuleInfo(info.packageName, 0);
+                if (moduleInfo.isHidden()) {
+                    continue;
+                }
+            } catch (PackageManager.NameNotFoundException e) {
+                // Not a Mainline module: an ordinary app.
             }
 
             // Resource overlays (e.g. icon packs) add no useful info or settings, showing
