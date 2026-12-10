@@ -93,7 +93,7 @@ public class DatabaseIndexingManager {
     private static final Object INDEX_LOCK = new Object();
 
     /** When an indexing pass last finished in this process (elapsed realtime), or 0. */
-    private static long sLastIndexedElapsedMs; // Guarded by INDEX_LOCK.
+    private static volatile long sLastIndexedElapsedMs;
 
     @VisibleForTesting
     final AtomicBoolean mIsIndexingComplete = new AtomicBoolean(false);
@@ -132,47 +132,63 @@ public class DatabaseIndexingManager {
     private static final AtomicBoolean sBackgroundRefreshInFlight = new AtomicBoolean(false);
 
     /**
-     * Ensures a usable index exists on disk. If an index is already ready and only stale beyond
-     * {@code maxAgeMs}, kicks off a background refresh on the shared executor and returns
-     * immediately (stale-while-revalidate) so binder callers like Core never stall behind a
-     * periodic refresh. Only the first cold build blocks synchronously.
+     * Ensures a usable index exists on disk. If an index is already ready, returns immediately
+     * without acquiring {@link #INDEX_LOCK} so concurrent queries never wait behind an in-flight
+     * background refresh; if stale beyond {@code maxAgeMs}, triggers one asynchronous refresh
+     * (stale-while-revalidate). Only a cold build with no index on disk blocks synchronously.
      */
     public void ensureIndexFresh(long maxAgeMs) {
+        if (mIsIndexReady.get()) {
+            final long lastIndexed = sLastIndexedElapsedMs;
+            if (lastIndexed == 0 || SystemClock.elapsedRealtime() - lastIndexed >= maxAgeMs) {
+                if (sBackgroundRefreshInFlight.compareAndSet(false, true)) {
+                    startBackgroundRefresh();
+                }
+            }
+            return;
+        }
         final boolean triggerAsyncRefresh;
         synchronized (INDEX_LOCK) {
-            final long now = SystemClock.elapsedRealtime();
-            if (sLastIndexedElapsedMs != 0 && now - sLastIndexedElapsedMs < maxAgeMs) {
-                return;
-            }
-            // Open the database before checking isFullIndex so onUpgrade/onOpen reconstruct runs first.
-            getWritableDatabase();
-            final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
-            final List<ResolveInfo> providers =
-                    mContext.getPackageManager().queryIntentContentProviders(intent, 0);
-            final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
-            if (!isFullIndex) {
-                mIsIndexReady.set(true);
-                triggerAsyncRefresh = sBackgroundRefreshInFlight.compareAndSet(false, true);
+            if (mIsIndexReady.get()) {
+                final long lastIndexed = sLastIndexedElapsedMs;
+                triggerAsyncRefresh = (lastIndexed == 0
+                        || SystemClock.elapsedRealtime() - lastIndexed >= maxAgeMs)
+                        && sBackgroundRefreshInFlight.compareAndSet(false, true);
             } else {
-                triggerAsyncRefresh = false;
-                try {
-                    performIndexing();
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "Indexing failed; searching the existing index", e);
+                // Open the database before checking isFullIndex so onUpgrade/onOpen reconstruct runs first.
+                getWritableDatabase();
+                final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
+                final List<ResolveInfo> providers =
+                        mContext.getPackageManager().queryIntentContentProviders(intent, 0);
+                final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
+                if (!isFullIndex) {
+                    mIsIndexReady.set(true);
+                    triggerAsyncRefresh = sBackgroundRefreshInFlight.compareAndSet(false, true);
+                } else {
+                    triggerAsyncRefresh = false;
+                    try {
+                        performIndexing();
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "Indexing failed; searching the existing index", e);
+                    }
                 }
             }
         }
         if (triggerAsyncRefresh) {
-            FeatureFactory.get(mContext).searchFeatureProvider().getExecutorService().execute(() -> {
-                try {
-                    performIndexing();
-                } catch (RuntimeException e) {
-                    Log.w(TAG, "Background indexing failed; keeping existing index", e);
-                } finally {
-                    sBackgroundRefreshInFlight.set(false);
-                }
-            });
+            startBackgroundRefresh();
         }
+    }
+
+    private void startBackgroundRefresh() {
+        FeatureFactory.get(mContext).searchFeatureProvider().getExecutorService().execute(() -> {
+            try {
+                performIndexing();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Background indexing failed; keeping existing index", e);
+            } finally {
+                sBackgroundRefreshInFlight.set(false);
+            }
+        });
     }
 
     /**
@@ -423,11 +439,15 @@ public class DatabaseIndexingManager {
     @VisibleForTesting
     void updateDataInDatabase(SQLiteDatabase database,
             Map<String, Set<String>> nonIndexableKeys) {
+        updateEnabledForTable(database, TABLE_PREFS_INDEX, nonIndexableKeys);
+    }
+
+    private static void updateEnabledForTable(SQLiteDatabase database, String table,
+            Map<String, Set<String>> nonIndexableKeys) {
         final String[] columns = {DOCID, DATA_AUTHORITY, DATA_KEY_REF, ENABLED};
         final List<Long> toEnable = new ArrayList<>();
         final List<Long> toDisable = new ArrayList<>();
-        try (Cursor cursor = database.query(TABLE_PREFS_INDEX, columns, null, null, null, null,
-                null)) {
+        try (Cursor cursor = database.query(table, columns, null, null, null, null, null)) {
             while (cursor.moveToNext()) {
                 final Set<String> authorityKeys = nonIndexableKeys.get(cursor.getString(1));
                 if (authorityKeys == null) {
@@ -442,23 +462,25 @@ public class DatabaseIndexingManager {
                 }
             }
         }
-        setEnabled(database, toDisable, false);
-        setEnabled(database, toEnable, true);
+        setEnabled(database, table, toDisable, false);
+        setEnabled(database, table, toEnable, true);
     }
 
-    private static void setEnabled(SQLiteDatabase database, List<Long> docIds, boolean enabled) {
+    private static void setEnabled(SQLiteDatabase database, String table, List<Long> docIds,
+            boolean enabled) {
         final ContentValues values = new ContentValues();
         values.put(ENABLED, enabled ? 1 : 0);
         final String where = DOCID + " = ?";
         for (Long docId : docIds) {
-            database.update(TABLE_PREFS_INDEX, values, where, new String[] {docId.toString()});
+            database.update(table, values, where, new String[] {docId.toString()});
         }
     }
 
     /**
      * Replaces the dynamic rows with this session's dynamic_indexables_raw rows, filtered by
      * {@link DynamicRowFilter} against the static index. Rows of providers whose query failed
-     * this session are kept.
+     * this session are kept, with fresh non-indexable keys applied so unavailable settings are
+     * disabled without discarding cached text.
      */
     private void updateDynamicDataInDatabase(SQLiteDatabase database, PreIndexData preIndexData,
             BreadcrumbResolver breadcrumbs, boolean highlightableMenu) {
@@ -486,6 +508,8 @@ public class DatabaseIndexingManager {
                     + " IN (SELECT " + DOCID + " FROM " + TABLE_DYNAMIC_PREFS_INDEX + " WHERE "
                     + replaced + ")", args);
             database.delete(TABLE_DYNAMIC_PREFS_INDEX, replaced, args);
+            updateEnabledForTable(database, TABLE_DYNAMIC_PREFS_INDEX,
+                    preIndexData.getNonIndexableKeys());
         }
         insertIndexData(database, TABLE_DYNAMIC_PREFS_INDEX, TABLE_DYNAMIC_PREFS_FTS, rows,
                 breadcrumbs);
