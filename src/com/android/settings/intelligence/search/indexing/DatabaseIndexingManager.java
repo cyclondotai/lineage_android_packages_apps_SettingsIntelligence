@@ -128,21 +128,50 @@ public class DatabaseIndexingManager {
         task.execute();
     }
 
+    /** True while a stale-while-revalidate background refresh is queued or running. */
+    private static final AtomicBoolean sBackgroundRefreshInFlight = new AtomicBoolean(false);
+
     /**
-     * Indexes now unless an indexing pass finished within {@code maxAgeMs}, waiting for one that
-     * is running. A failing provider does not fail the caller: the existing index is kept.
+     * Ensures a usable index exists on disk. If an index is already ready and only stale beyond
+     * {@code maxAgeMs}, kicks off a background refresh on the shared executor and returns
+     * immediately (stale-while-revalidate) so binder callers like Core never stall behind a
+     * periodic refresh. Only the first cold build blocks synchronously.
      */
     public void ensureIndexFresh(long maxAgeMs) {
+        final boolean triggerAsyncRefresh;
         synchronized (INDEX_LOCK) {
-            if (sLastIndexedElapsedMs != 0
-                    && SystemClock.elapsedRealtime() - sLastIndexedElapsedMs < maxAgeMs) {
+            final long now = SystemClock.elapsedRealtime();
+            if (sLastIndexedElapsedMs != 0 && now - sLastIndexedElapsedMs < maxAgeMs) {
                 return;
             }
-            try {
-                performIndexing();
-            } catch (RuntimeException e) {
-                Log.w(TAG, "Indexing failed; searching the existing index", e);
+            // Open the database before checking isFullIndex so onUpgrade/onOpen reconstruct runs first.
+            getWritableDatabase();
+            final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
+            final List<ResolveInfo> providers =
+                    mContext.getPackageManager().queryIntentContentProviders(intent, 0);
+            final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
+            if (!isFullIndex) {
+                mIsIndexReady.set(true);
+                triggerAsyncRefresh = sBackgroundRefreshInFlight.compareAndSet(false, true);
+            } else {
+                triggerAsyncRefresh = false;
+                try {
+                    performIndexing();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Indexing failed; searching the existing index", e);
+                }
             }
+        }
+        if (triggerAsyncRefresh) {
+            FeatureFactory.get(mContext).searchFeatureProvider().getExecutorService().execute(() -> {
+                try {
+                    performIndexing();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "Background indexing failed; keeping existing index", e);
+                } finally {
+                    sBackgroundRefreshInFlight.set(false);
+                }
+            });
         }
     }
 
@@ -161,6 +190,9 @@ public class DatabaseIndexingManager {
      */
     private void performIndexing(@Nullable Runnable onExistingIndexReady) {
         synchronized (INDEX_LOCK) {
+            // Open the database before checking isFullIndex so onUpgrade/onOpen reconstruct()
+            // clears SharedPreferences before we decide whether a full index is required.
+            getWritableDatabase();
             final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
             final List<ResolveInfo> providers =
                     mContext.getPackageManager().queryIntentContentProviders(intent, 0);
@@ -436,6 +468,7 @@ public class DatabaseIndexingManager {
         List<IndexData> rows = DynamicRowFilter.filter(
                 mConverter.convertDynamicRawData(preIndexData),
                 row -> row.key, row -> row.updatedTitle,
+                row -> row.className, row -> row.intentAction,
                 loadStaticKeys(database), loadEnabledStaticTitles(database));
         if (highlightableMenu) {
             rows = updateIndexDataPayload(mContext, rows);

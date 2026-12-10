@@ -22,16 +22,20 @@ import java.util.Set;
 @RunWith(JUnit4.class)
 public class DynamicRowFilterTest {
 
-    /** A dynamic row: key and title. */
+    /** A dynamic row: key, title, className, intentAction. */
     private static String[] row(String key, String title) {
-        return new String[] {key, title};
+        return new String[] {key, title, "com.android.settings.Fragment", null};
+    }
+
+    private static String[] row(String key, String title, String className, String intentAction) {
+        return new String[] {key, title, className, intentAction};
     }
 
     private static List<String> keep(List<String[]> rows, Set<String> staticKeys,
             Set<String> staticTitles) {
         final List<String> keys = new ArrayList<>();
-        for (String[] row : DynamicRowFilter.filter(rows, r -> r[0], r -> r[1], staticKeys,
-                staticTitles)) {
+        for (String[] row : DynamicRowFilter.filter(rows, r -> r[0], r -> r[1], r -> r[2],
+                r -> r[3], staticKeys, staticTitles)) {
             keys.add(row[0]);
         }
         return keys;
@@ -93,5 +97,16 @@ public class DynamicRowFilterTest {
                 row("dashboard_tile_pref_x", "Health\u00a0Connect"));
         assertEquals(Collections.emptyList(), keep(rows, Collections.<String>emptySet(),
                 titles("Health Connect")));
+    }
+
+    @Test
+    public void dropsRowsWithoutClassNameOrIntentAction() {
+        final List<String[]> rows = Arrays.asList(
+                row("ok_fragment", "Sleeping", "com.android.settings.ModesFragment", null),
+                row("ok_intent", "Dark theme", null, "android.intent.action.MAIN"),
+                row("dead_null", "Orphan tile", null, null),
+                row("dead_blank", "Blank tile", "   ", ""));
+        assertEquals(Arrays.asList("ok_fragment", "ok_intent"),
+                keep(rows, Collections.<String>emptySet(), Collections.<String>emptySet()));
     }
 }

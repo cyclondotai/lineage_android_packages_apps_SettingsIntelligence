@@ -333,4 +333,37 @@ public class SettingsSearchEngineTest {
         final List<SettingsSearchEngine.SearchHit> hits = search("schedule");
         assertEquals("Display > Dark theme", hits.get(0).row.breadcrumbs);
     }
+
+    @Test
+    public void catalystRow_replacesStaticLegacyDuplicateAndKeepsHigherScore() {
+        final FakeSearchIndex index = new FakeSearchIndex();
+        index.add(builder("dark_ui_mode", "Dark theme")
+                .breadcrumbs("Display")
+                .keywords("theme dark mode night")
+                .build());
+        index.add(builder("CS:dark_ui_mode/dark_ui_mode", "Dark theme")
+                .breadcrumbs("Display")
+                .dynamic()
+                .build());
+        final SettingsSearchEngine engine = new SettingsSearchEngine(index, Locale.US);
+        final List<SettingsSearchEngine.SearchHit> hits = engine.search("dark theme", 10);
+        assertEquals(1, hits.size());
+        assertEquals("CS:dark_ui_mode/dark_ui_mode", hits.get(0).row.dataKey);
+    }
+
+    @Test
+    public void catalystRow_collapsesWithLegacyRowEvenWhenBreadcrumbsDiffer() {
+        final FakeSearchIndex index = new FakeSearchIndex();
+        index.add(builder("dark_ui_mode", "Dark theme")
+                .breadcrumbs("Display")
+                .build());
+        index.add(builder("CS:dark_ui_mode/dark_ui_mode", "Dark theme")
+                .breadcrumbs("Dark theme")
+                .dynamic()
+                .build());
+        final SettingsSearchEngine engine = new SettingsSearchEngine(index, Locale.US);
+        final List<SettingsSearchEngine.SearchHit> hits = engine.search("dark theme", 10);
+        assertEquals(1, hits.size());
+        assertEquals("CS:dark_ui_mode/dark_ui_mode", hits.get(0).row.dataKey);
+    }
 }

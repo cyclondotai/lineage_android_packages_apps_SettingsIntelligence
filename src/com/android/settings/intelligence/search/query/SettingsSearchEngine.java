@@ -127,7 +127,8 @@ public final class SettingsSearchEngine {
     }
 
     /**
-     * Best first; one hit per data key and per (title, breadcrumbs), keeping the better one.
+     * Best first; one hit per data key and per (title, breadcrumbs) or Catalyst/legacy key pair,
+     * preferring the Catalyst {@code CS:} direct-intent row while keeping the higher score.
      */
     static List<SearchHit> rank(Iterable<SearchHit> hits, int limit) {
         final List<SearchHit> sorted = new ArrayList<>();
@@ -143,17 +144,58 @@ public final class SettingsSearchEngine {
             }
         }
         final Map<String, SearchHit> byText = new LinkedHashMap<>();
+        final Map<String, String> catalystToText = new HashMap<>();
         for (SearchHit hit : byKey.values()) {
-            final String text = SearchTextNormalizer.normalizeForCompare(hit.row.title) + '\u0000'
+            final String normTitle = SearchTextNormalizer.normalizeForCompare(hit.row.title);
+            final String text = normTitle + '\u0000'
                     + SearchTextNormalizer.normalizeForCompare(hit.row.breadcrumbs);
-            if (!byText.containsKey(text)) {
-                byText.put(text, hit);
+            final String baseKey = catalystBaseKey(hit.row.dataKey);
+            final String pairKey = baseKey != null ? normTitle + '\u0000' + baseKey : null;
+
+            String existingBucket = byText.containsKey(text) ? text : null;
+            if (existingBucket == null && pairKey != null) {
+                existingBucket = catalystToText.get(pairKey);
             }
-            if (byText.size() >= limit) {
-                break;
+
+            if (existingBucket == null) {
+                byText.put(text, hit);
+                if (pairKey != null) {
+                    catalystToText.put(pairKey, text);
+                }
+            } else {
+                final SearchHit existing = byText.get(existingBucket);
+                if (isCatalystKey(hit.row.dataKey) && !isCatalystKey(existing.row.dataKey)) {
+                    byText.put(existingBucket,
+                            new SearchHit(hit.row, Math.max(existing.score, hit.score)));
+                }
             }
         }
-        return new ArrayList<>(byText.values());
+        final List<SearchHit> deduped = new ArrayList<>(byText.values());
+        Collections.sort(deduped, HIT_ORDER);
+        return deduped.size() > limit ? new ArrayList<>(deduped.subList(0, limit)) : deduped;
+    }
+
+    private static boolean isCatalystKey(String key) {
+        return key != null && key.startsWith("CS:");
+    }
+
+    /**
+     * Strips {@code CS:<screen>/} to the preference key, or returns the plain key itself, so a
+     * Catalyst row ({@code CS:dark_ui_mode/dark_ui_mode}) and its legacy static counterpart
+     * ({@code dark_ui_mode}) collapse into one result even if their breadcrumbs differ.
+     */
+    private static String catalystBaseKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        if (!key.startsWith("CS:")) {
+            return key;
+        }
+        final int slash = key.lastIndexOf('/');
+        if (slash <= 3 || slash >= key.length() - 1) {
+            return null;
+        }
+        return key.substring(slash + 1);
     }
 
     /** Score, then shorter title, then title and key, so equal scores keep a stable order. */

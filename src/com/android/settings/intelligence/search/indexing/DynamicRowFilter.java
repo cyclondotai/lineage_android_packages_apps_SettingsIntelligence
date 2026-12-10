@@ -38,18 +38,27 @@ public final class DynamicRowFilter {
      * @param rows dynamic rows in provider order
      * @param keyOf a row's key
      * @param titleOf a row's title
+     * @param classNameOf a row's fragment class name (nullable)
+     * @param intentActionOf a row's direct intent action (nullable)
      * @param staticKeys keys of every static row
      * @param enabledStaticTitles {@link SearchTextNormalizer#normalizeForCompare normalized}
      *     titles of the enabled static rows
      */
     public static <T> List<T> filter(List<T> rows, Function<T, String> keyOf,
-            Function<T, String> titleOf, Set<String> staticKeys, Set<String> enabledStaticTitles) {
+            Function<T, String> titleOf, Function<T, String> classNameOf,
+            Function<T, String> intentActionOf, Set<String> staticKeys,
+            Set<String> enabledStaticTitles) {
         final List<T> kept = new ArrayList<>(rows.size());
         final Set<String> seenKeys = new HashSet<>();
         for (T row : rows) {
             final String key = keyOf.apply(row);
             final String title = titleOf.apply(row);
             if (key == null || key.isEmpty() || !SearchTextNormalizer.hasSearchableText(title)) {
+                continue;
+            }
+            if (isBlank(classNameOf.apply(row)) && isBlank(intentActionOf.apply(row))) {
+                // Tapping a row with neither fragment class nor intent action silently finishes
+                // in SearchResultTrampoline and cannot be opened by Core either.
                 continue;
             }
             if (staticKeys.contains(key) || !seenKeys.add(key)) {
@@ -62,5 +71,9 @@ public final class DynamicRowFilter {
             kept.add(row);
         }
         return kept;
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
     }
 }

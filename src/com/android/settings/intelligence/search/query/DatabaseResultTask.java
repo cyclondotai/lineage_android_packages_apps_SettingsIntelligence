@@ -68,6 +68,8 @@ public class DatabaseResultTask extends SearchQueryTask.QueryWorker {
         return QUERY_WORKER_ID;
     }
 
+    private static final int UI_RESULT_LIMIT = 100;
+
     @Override
     protected List<? extends SearchResult> query() {
         if (mQuery == null || mQuery.isEmpty()) {
@@ -82,10 +84,10 @@ public class DatabaseResultTask extends SearchQueryTask.QueryWorker {
             executorService.execute(rankerTask);
         }
 
-        // Ranked best first and deduplicated by the engine.
+        // Ranked best first and deduplicated by the engine; capped to stay well inside
+        // SearchResultAggregator's timeout on 1-letter queries.
         final List<SearchResult> results = mConverter.convertHits(
-                SqliteSearchIndexReader.newEngine(mContext).search(
-                        mQuery, SettingsSearchEngine.NO_LIMIT));
+                SqliteSearchIndexReader.newEngine(mContext).search(mQuery, UI_RESULT_LIMIT));
 
         // Try to retrieve the scores in time. Otherwise use the engine's ranking.
         if (rankerTask != null) {
