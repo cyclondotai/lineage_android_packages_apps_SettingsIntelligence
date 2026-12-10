@@ -144,7 +144,7 @@ public class SearchFeatureProviderImpl implements SearchFeatureProvider {
     }
 
     @Override
-    public ExecutorService getExecutorService() {
+    public synchronized ExecutorService getExecutorService() {
         if (mExecutorService == null) {
             mExecutorService = Executors.newCachedThreadPool();
         }

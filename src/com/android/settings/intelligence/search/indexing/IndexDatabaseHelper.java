@@ -288,8 +288,14 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
                 .edit()
                 .clear()
                 .commit();
-        dropTables(db);
-        bootstrapDB(db);
+        db.beginTransaction();
+        try {
+            dropTables(db);
+            bootstrapDB(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private String getBuildVersion(SQLiteDatabase db) {
@@ -349,6 +355,7 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
                         DEVICE_POLICY_RESOURCES_VERSION_KEY, () -> null);
         context.getSharedPreferences(SHARED_PREFS_TAG, Context.MODE_PRIVATE)
                 .edit()
+                .clear()
                 .putBoolean(localeStr, true)
                 .putBoolean(fingerprint, true)
                 .putString(PREF_KEY_INDEXED_PROVIDERS, providerVersionedNames)

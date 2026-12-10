@@ -59,7 +59,6 @@ import com.android.settings.intelligence.search.SearchFeatureProvider;
 import com.android.settings.intelligence.search.SearchIndexableRaw;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -69,8 +68,6 @@ import java.util.Set;
 public class PreIndexDataCollector {
 
     private static final String TAG = "IndexableDataCollector";
-
-    private static final List<String> EMPTY_LIST = Collections.emptyList();
 
     private Context mContext;
 
@@ -209,7 +206,9 @@ public class PreIndexDataCollector {
         final List<String> keys =
                 getNonIndexablesKeysFromRemoteProvider(packageName, authority);
 
-        if (keys != null && !keys.isEmpty()) {
+        // Record successful empty responses too so previously disabled rows are re-enabled
+        // once their keys leave the provider's non-indexable list; failed queries return null.
+        if (keys != null) {
             Set<String> keySet = new ArraySet<>();
             keySet.addAll(keys);
             mIndexData.addNonIndexableKeysForAuthority(authority, keySet);
@@ -228,7 +227,7 @@ public class PreIndexDataCollector {
         } catch (PackageManager.NameNotFoundException e) {
             Log.w(TAG, "Could not create context for " + packageName + ": "
                     + Log.getStackTraceString(e));
-            return EMPTY_LIST;
+            return null;
         }
     }
 
@@ -360,14 +359,20 @@ public class PreIndexDataCollector {
             String[] projection) {
 
         final ContentResolver resolver = packageContext.getContentResolver();
-        final Cursor cursor = resolver.query(uri, projection, null, null, null);
-        final List<String> result = new ArrayList<>();
+        final Cursor cursor;
+        try {
+            cursor = resolver.query(uri, projection, null, null, null);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not query non-indexable keys for Uri: " + uri, e);
+            return null;
+        }
 
         if (cursor == null) {
             Log.w(TAG, "Cannot add index data for Uri: " + uri.toString());
-            return result;
+            return null;
         }
 
+        final List<String> result = new ArrayList<>();
         try {
             final int count = cursor.getCount();
             if (count > 0) {

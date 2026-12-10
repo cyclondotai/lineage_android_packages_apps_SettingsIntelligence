@@ -208,17 +208,17 @@ public class DatabaseIndexingManager {
         synchronized (INDEX_LOCK) {
             // Open the database before checking isFullIndex so onUpgrade/onOpen reconstruct()
             // clears SharedPreferences before we decide whether a full index is required.
-            getWritableDatabase();
+            if (getWritableDatabase() == null) {
+                Log.w(TAG, "Cannot perform indexing as I cannot get a writable database");
+                return;
+            }
             final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
             final List<ResolveInfo> providers =
                     mContext.getPackageManager().queryIntentContentProviders(intent, 0);
 
             final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
 
-            if (isFullIndex) {
-                mIsIndexReady.set(false);
-                rebuildDatabase();
-            } else {
+            if (!isFullIndex) {
                 mIsIndexReady.set(true);
                 if (onExistingIndexReady != null) {
                     onExistingIndexReady.run();
@@ -249,24 +249,12 @@ public class DatabaseIndexingManager {
     }
 
     /**
-     * Drop the currently stored database, and clear the flags which mark the database as indexed.
-     */
-    private void rebuildDatabase() {
-        // Drop the database when the locale or build has changed. This eliminates rows which are
-        // dynamically inserted in the old language, or deprecated settings.
-        final SQLiteDatabase db = getWritableDatabase();
-        IndexDatabaseHelper.getInstance(mContext).reconstruct(db);
-    }
-
-    /**
      * Adds new data to the database and verifies the correctness of the ENABLED column.
-     * First, the data to be updated and all non-indexable keys are copied locally.
-     * Then all new data to be added is inserted, with breadcrumbs from the site map.
-     * Then search results are verified to have the correct value of enabled.
-     * Finally, the dynamic rows are replaced with this session's.
-     * All of it is one transaction, so searches see either the old index or the new one.
+     * On a full rebuild, existing index, site-map and dynamic tables are cleared inside the same
+     * transaction as the replacement inserts so WAL readers always see either the previous
+     * committed index or the newly published one.
      *
-     * @param isFullIndex true the database needs to be rebuilt.
+     * @param isFullIndex true when the database needs to be rebuilt atomically.
      */
     @VisibleForTesting
     void updateDatabase(PreIndexData preIndexData, boolean isFullIndex) {
@@ -280,6 +268,14 @@ public class DatabaseIndexingManager {
 
         try {
             database.beginTransaction();
+
+            if (isFullIndex) {
+                database.delete(TABLE_PREFS_FTS, null, null);
+                database.delete(TABLE_PREFS_INDEX, null, null);
+                database.delete(TABLE_SITE_MAP, null, null);
+                database.delete(TABLE_DYNAMIC_PREFS_FTS, null, null);
+                database.delete(TABLE_DYNAMIC_PREFS_INDEX, null, null);
+            }
 
             // Convert all Pre-index data to Index data and and insert to db.
             List<IndexData> indexData = getIndexData(preIndexData);
@@ -576,7 +572,6 @@ public class DatabaseIndexingManager {
         protected void onPreExecute() {
             mIndexStartTime = System.currentTimeMillis();
             mIsIndexingComplete.set(false);
-            mIsIndexReady.set(false);
         }
 
         @Override
