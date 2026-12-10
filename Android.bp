@@ -83,6 +83,7 @@ filegroup {
     srcs: [
         "src/com/android/settings/intelligence/search/indexing/BreadcrumbResolver.java",
         "src/com/android/settings/intelligence/search/indexing/DynamicRowFilter.java",
+        "src/com/android/settings/intelligence/search/provider/SearchProviderContract.java",
         "src/com/android/settings/intelligence/search/query/SearchIndexRow.java",
         "src/com/android/settings/intelligence/search/query/SearchQuery.java",
         "src/com/android/settings/intelligence/search/query/SearchScorer.java",
