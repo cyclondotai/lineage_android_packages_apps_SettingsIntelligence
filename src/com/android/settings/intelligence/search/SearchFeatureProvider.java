@@ -75,6 +75,14 @@ public interface SearchFeatureProvider {
     boolean isIndexingComplete(Context context);
 
     /**
+     * @return true when the index can answer queries: this session's indexing is complete, or
+     * an index from an earlier session is on disk while this session refreshes it.
+     */
+    default boolean isIndexReady(Context context) {
+        return isIndexingComplete(context);
+    }
+
+    /**
      * @return a {@link ExecutorService} to be shared between search tasks.
      */
     ExecutorService getExecutorService();

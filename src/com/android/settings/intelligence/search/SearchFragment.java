@@ -58,11 +58,13 @@ import java.util.List;
  * This fragment manages the lifecycle of indexing and searching.
  *
  * In onCreate, the indexing process is initiated in DatabaseIndexingManager.
- * While the indexing is happening, loaders are blocked from accessing the database, but the user
- * is free to start typing their query.
+ * When an index from an earlier session is on disk, queries run against it at once while the
+ * session's refresh (non-indexable keys and dynamic rows) runs in the background. Only while a
+ * first or full index is built are loaders blocked from accessing the database; the user is
+ * still free to start typing their query.
  *
- * When the indexing is complete, the fragment gets a callback to initialize the loaders and search
- * the query if the user has entered text.
+ * When the index becomes usable and again when the indexing is complete, the fragment gets a
+ * callback to initialize the loaders and search the query if the user has entered text.
  */
 public class SearchFragment extends Fragment implements SearchView.OnQueryTextListener,
         LoaderManager.LoaderCallbacks<List<? extends SearchResult>>, IndexingCallback {
@@ -230,8 +232,8 @@ public class SearchFragment extends Fragment implements SearchView.OnQueryTextLi
         mNeverEnteredQuery = false;
         mQuery = query;
 
-        // If indexing is not finished, register the query text, but don't search.
-        if (!mSearchFeatureProvider.isIndexingComplete(getActivity())) {
+        // Until a usable index is on disk, register the query text, but don't search.
+        if (!mSearchFeatureProvider.isIndexReady(getActivity())) {
             return true;
         }
 
@@ -280,10 +282,27 @@ public class SearchFragment extends Fragment implements SearchView.OnQueryTextLi
     }
 
     /**
+     * Gets called when an index from an earlier session can answer queries while this session
+     * refreshes it.
+     */
+    @Override
+    public void onIndexReady() {
+        // This can arrive right after onCreate; before the view exists, onResume queries.
+        if (getView() == null) {
+            return;
+        }
+        onIndexUpdated();
+    }
+
+    /**
      * Gets called when Indexing is completed.
      */
     @Override
     public void onIndexingFinished() {
+        onIndexUpdated();
+    }
+
+    private void onIndexUpdated() {
         if (getActivity() == null) {
             return;
         }

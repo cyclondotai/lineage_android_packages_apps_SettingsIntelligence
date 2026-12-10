@@ -76,3 +76,32 @@ cyclon_settingsintelligence_android_app {
     static_libs: ["SettingsIntelligence-core"],
     resource_dirs: [],
 }
+
+// The search ranking classes without Android dependencies, which also run on the host.
+filegroup {
+    name: "SettingsIntelligence-search-host-testable-src",
+    srcs: [
+        "src/com/android/settings/intelligence/search/indexing/BreadcrumbResolver.java",
+        "src/com/android/settings/intelligence/search/indexing/DynamicRowFilter.java",
+        "src/com/android/settings/intelligence/search/query/SearchIndexRow.java",
+        "src/com/android/settings/intelligence/search/query/SearchQuery.java",
+        "src/com/android/settings/intelligence/search/query/SearchScorer.java",
+        "src/com/android/settings/intelligence/search/query/SearchTextNormalizer.java",
+        "src/com/android/settings/intelligence/search/query/SettingsSearchEngine.java",
+    ],
+    visibility: ["//visibility:private"],
+}
+
+// Host unit tests of Settings search ranking: atest SettingsIntelligenceSearchHostTests
+java_test_host {
+    name: "SettingsIntelligenceSearchHostTests",
+    srcs: [
+        "tests/host/src/**/*.java",
+        ":SettingsIntelligence-search-host-testable-src",
+    ],
+    static_libs: ["junit"],
+    test_suites: ["general-tests"],
+    test_options: {
+        unit_test: true,
+    },
+}

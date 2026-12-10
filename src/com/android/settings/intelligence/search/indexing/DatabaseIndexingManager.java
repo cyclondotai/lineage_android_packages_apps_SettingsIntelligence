@@ -17,6 +17,7 @@
 package com.android.settings.intelligence.search.indexing;
 
 import static com.android.settings.intelligence.search.SearchFeatureProvider.DEBUG;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.BREADCRUMBS;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.CLASS_NAME;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.DATA_AUTHORITY;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.DATA_ENTRIES;
@@ -27,17 +28,22 @@ import static com.android.settings.intelligence.search.indexing.IndexDatabaseHel
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.DATA_SUMMARY_ON_NORMALIZED;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.DATA_TITLE;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.DATA_TITLE_NORMALIZED;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.DOCID;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.ENABLED;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.ICON;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.INTENT_ACTION;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.INTENT_TARGET_CLASS;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.INTENT_TARGET_PACKAGE;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.IS_TOP_LEVEL;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.PAYLOAD;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.PAYLOAD_TYPE;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.SCREEN_TITLE;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.IndexColumns.TOP_LEVEL_MENU_KEY;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.Tables.TABLE_DYNAMIC_PREFS_FTS;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.Tables.TABLE_DYNAMIC_PREFS_INDEX;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.Tables.TABLE_PREFS_FTS;
 import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.Tables.TABLE_PREFS_INDEX;
-import static com.android.settings.intelligence.search.query.DatabaseResultTask.SELECT_COLUMNS;
+import static com.android.settings.intelligence.search.indexing.IndexDatabaseHelper.Tables.TABLE_SITE_MAP;
 
 import android.content.ContentValues;
 import android.content.Context;
@@ -47,18 +53,24 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteException;
 import android.os.AsyncTask;
+import android.os.SystemClock;
 import android.provider.SearchIndexablesContract;
 import android.text.TextUtils;
 import android.util.Log;
 import android.util.Pair;
 
+import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 
 import com.android.settings.intelligence.nano.SettingsIntelligenceLogProto;
 import com.android.settings.intelligence.overlay.FeatureFactory;
+import com.android.settings.intelligence.search.query.SearchTextNormalizer;
 import com.android.settings.intelligence.search.sitemap.HighlightableMenu;
 import com.android.settings.intelligence.search.sitemap.SiteMapPair;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -66,7 +78,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Consumes the SearchIndexableProvider content providers.
- * Updates the Resource, Raw Data and non-indexable data for Search.
+ * Updates the Resource, Raw Data, dynamic Raw Data and non-indexable data for Search.
  *
  * TODO(b/33577327) this class needs to be refactored by moving most of its methods into controllers
  */
@@ -74,8 +86,20 @@ public class DatabaseIndexingManager {
 
     private static final String TAG = "DatabaseIndexingManager";
 
+    /**
+     * Serializes indexing between the search UI's task and the search provider's binder threads.
+     * Static because both reach the database through the process-wide IndexDatabaseHelper.
+     */
+    private static final Object INDEX_LOCK = new Object();
+
+    /** When an indexing pass last finished in this process (elapsed realtime), or 0. */
+    private static long sLastIndexedElapsedMs; // Guarded by INDEX_LOCK.
+
     @VisibleForTesting
     final AtomicBoolean mIsIndexingComplete = new AtomicBoolean(false);
+
+    /** True while the database holds a complete index that queries can use. */
+    private final AtomicBoolean mIsIndexReady = new AtomicBoolean(false);
 
     private PreIndexDataCollector mCollector;
     private IndexDataConverter mConverter;
@@ -90,35 +114,81 @@ public class DatabaseIndexingManager {
         return mIsIndexingComplete.get();
     }
 
+    /**
+     * True when queries can run: an index built in an earlier session is on disk (this
+     * session's refresh of dynamic rows and non-indexable keys may still be running), or this
+     * session's indexing has finished. False while a first or full index is being built.
+     */
+    public boolean isIndexReady() {
+        return mIsIndexReady.get();
+    }
+
     public void indexDatabase(IndexingCallback callback) {
         IndexingTask task = new IndexingTask(callback);
         task.execute();
     }
 
     /**
+     * Indexes now unless an indexing pass finished within {@code maxAgeMs}, waiting for one that
+     * is running. A failing provider does not fail the caller: the existing index is kept.
+     */
+    public void ensureIndexFresh(long maxAgeMs) {
+        synchronized (INDEX_LOCK) {
+            if (sLastIndexedElapsedMs != 0
+                    && SystemClock.elapsedRealtime() - sLastIndexedElapsedMs < maxAgeMs) {
+                return;
+            }
+            try {
+                performIndexing();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Indexing failed; searching the existing index", e);
+            }
+        }
+    }
+
+    /**
      * Accumulate all data and non-indexable keys from each of the content-providers.
      * Only the first indexing for the default language gets static search results - subsequent
-     * calls will only gather non-indexable keys.
+     * calls only gather non-indexable keys and dynamic raw data.
      */
     public void performIndexing() {
-        final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
-        final List<ResolveInfo> providers =
-                mContext.getPackageManager().queryIntentContentProviders(intent, 0);
+        performIndexing(null /* onExistingIndexReady */);
+    }
 
-        final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
+    /**
+     * @param onExistingIndexReady run once it is known that an index from an earlier session can
+     *     answer queries while this pass refreshes it; not run for a first or full index
+     */
+    private void performIndexing(@Nullable Runnable onExistingIndexReady) {
+        synchronized (INDEX_LOCK) {
+            final Intent intent = new Intent(SearchIndexablesContract.PROVIDER_INTERFACE);
+            final List<ResolveInfo> providers =
+                    mContext.getPackageManager().queryIntentContentProviders(intent, 0);
 
-        if (isFullIndex) {
-            rebuildDatabase();
-        }
+            final boolean isFullIndex = IndexDatabaseHelper.isFullIndex(mContext, providers);
 
-        PreIndexData indexData = getIndexDataFromProviders(providers, isFullIndex);
+            if (isFullIndex) {
+                mIsIndexReady.set(false);
+                rebuildDatabase();
+            } else {
+                mIsIndexReady.set(true);
+                if (onExistingIndexReady != null) {
+                    onExistingIndexReady.run();
+                }
+            }
 
-        final long updateDatabaseStartTime = System.currentTimeMillis();
-        updateDatabase(indexData, isFullIndex);
-        IndexDatabaseHelper.setIndexed(mContext, providers);
-        if (DEBUG) {
-            final long updateDatabaseTime = System.currentTimeMillis() - updateDatabaseStartTime;
-            Log.d(TAG, "performIndexing updateDatabase took time: " + updateDatabaseTime);
+            PreIndexData indexData = getIndexDataFromProviders(providers, isFullIndex);
+
+            final long updateDatabaseStartTime = System.currentTimeMillis();
+            updateDatabase(indexData, isFullIndex);
+            IndexDatabaseHelper.setIndexed(mContext, providers);
+            sLastIndexedElapsedMs = SystemClock.elapsedRealtime();
+            mIsIndexReady.set(true);
+            if (DEBUG) {
+                final long updateDatabaseTime =
+                        System.currentTimeMillis() - updateDatabaseStartTime;
+                Log.d(TAG, "performIndexing updateDatabase took time: " + updateDatabaseTime);
+            }
         }
     }
 
@@ -143,9 +213,10 @@ public class DatabaseIndexingManager {
     /**
      * Adds new data to the database and verifies the correctness of the ENABLED column.
      * First, the data to be updated and all non-indexable keys are copied locally.
-     * Then all new data to be added is inserted.
+     * Then all new data to be added is inserted, with breadcrumbs from the site map.
      * Then search results are verified to have the correct value of enabled.
-     * Finally, we record that the locale has been indexed.
+     * Finally, the dynamic rows are replaced with this session's.
+     * All of it is one transaction, so searches see either the old index or the new one.
      *
      * @param isFullIndex true the database needs to be rebuilt.
      */
@@ -173,17 +244,22 @@ public class DatabaseIndexingManager {
                     .setInitialized(false);
 
             // Update payload based on the site map to find the top menu entry
-            if (HighlightableMenu.isFeatureEnabled(mContext)) {
+            final boolean highlightableMenu = HighlightableMenu.isFeatureEnabled(mContext);
+            if (highlightableMenu) {
                 indexData = updateIndexDataPayload(mContext, indexData);
             }
 
-            insertIndexData(database, indexData);
+            // Breadcrumbs come from the site map, so they are resolved once it is written.
+            final BreadcrumbResolver breadcrumbs = loadBreadcrumbResolver(database);
+            insertIndexData(database, TABLE_PREFS_INDEX, TABLE_PREFS_FTS, indexData, breadcrumbs);
 
             // Only check for non-indexable key updates after initial index.
             // Enabled state with non-indexable keys is checked when items are first inserted.
             if (!isFullIndex) {
                 updateDataInDatabase(database, nonIndexableKeys);
             }
+
+            updateDynamicDataInDatabase(database, preIndexData, breadcrumbs, highlightableMenu);
 
             database.setTransactionSuccessful();
         } finally {
@@ -211,9 +287,28 @@ public class DatabaseIndexingManager {
             return;
         }
         for (SiteMapPair pair : siteMapPairs) {
-            database.replaceOrThrow(IndexDatabaseHelper.Tables.TABLE_SITE_MAP,
-                    null /* nullColumnHack */, pair.toContentValue());
+            database.replaceOrThrow(TABLE_SITE_MAP, null /* nullColumnHack */,
+                    pair.toContentValue());
         }
+    }
+
+    /** The site map as written so far, for resolving breadcrumbs. */
+    private BreadcrumbResolver loadBreadcrumbResolver(SQLiteDatabase database) {
+        final BreadcrumbResolver resolver = new BreadcrumbResolver();
+        final String[] columns = {
+                IndexDatabaseHelper.SiteMapColumns.PARENT_CLASS,
+                IndexDatabaseHelper.SiteMapColumns.PARENT_TITLE,
+                IndexDatabaseHelper.SiteMapColumns.CHILD_CLASS,
+                IndexDatabaseHelper.SiteMapColumns.CHILD_TITLE,
+        };
+        try (Cursor cursor = database.query(TABLE_SITE_MAP, columns, null, null, null, null,
+                null)) {
+            while (cursor.moveToNext()) {
+                resolver.addPair(cursor.getString(0), cursor.getString(1), cursor.getString(2),
+                        cursor.getString(3));
+            }
+        }
+        return resolver;
     }
 
     private List<IndexData> updateIndexDataPayload(Context context, List<IndexData> indexData) {
@@ -224,18 +319,25 @@ public class DatabaseIndexingManager {
     }
 
     /**
-     * Inserts all of the entries in {@param indexData} into the {@param database}
-     * as Search Data and as part of the Information Hierarchy.
+     * Inserts all of the entries in {@param indexData} into {@param indexTable}, and their
+     * searchable text into {@param ftsTable} under the same docid. Rows without a searchable
+     * title, such as a lone non-breaking space, are skipped.
      */
-    private void insertIndexData(SQLiteDatabase database, List<IndexData> indexData) {
-        ContentValues values;
-
+    private void insertIndexData(SQLiteDatabase database, String indexTable, String ftsTable,
+            List<IndexData> indexData, BreadcrumbResolver breadcrumbResolver) {
         for (IndexData dataRow : indexData) {
-            if (TextUtils.isEmpty(dataRow.normalizedTitle)) {
+            final String titleNorm = SearchTextNormalizer.normalizeForIndex(dataRow.updatedTitle);
+            if (titleNorm.isEmpty()) {
                 continue;
             }
+            final List<String> breadcrumbs = breadcrumbResolver.resolve(dataRow.className,
+                    dataRow.screenTitle, dataRow.intentTargetClass);
+            // A row without a screen title (a dashboard tile) is on its class's screen.
+            final String screenTitle = SearchTextNormalizer.hasSearchableText(dataRow.screenTitle)
+                    || breadcrumbs.isEmpty()
+                    ? dataRow.screenTitle : breadcrumbs.get(breadcrumbs.size() - 1);
 
-            values = new ContentValues();
+            final ContentValues values = new ContentValues();
             values.put(DATA_TITLE, dataRow.updatedTitle);
             values.put(DATA_TITLE_NORMALIZED, dataRow.normalizedTitle);
             values.put(DATA_SUMMARY_ON, dataRow.updatedSummaryOn);
@@ -245,7 +347,7 @@ public class DatabaseIndexingManager {
             values.put(DATA_PACKAGE, dataRow.packageName);
             values.put(DATA_AUTHORITY, dataRow.authority);
             values.put(CLASS_NAME, dataRow.className);
-            values.put(SCREEN_TITLE, dataRow.screenTitle);
+            values.put(SCREEN_TITLE, screenTitle);
             values.put(INTENT_ACTION, dataRow.intentAction);
             values.put(INTENT_TARGET_PACKAGE, dataRow.intentTargetPackage);
             values.put(INTENT_TARGET_CLASS, dataRow.intentTargetClass);
@@ -255,8 +357,24 @@ public class DatabaseIndexingManager {
             values.put(PAYLOAD_TYPE, dataRow.payloadType);
             values.put(PAYLOAD, dataRow.payload);
             values.put(TOP_LEVEL_MENU_KEY, dataRow.topLevelMenuKey);
+            values.put(BREADCRUMBS, BreadcrumbResolver.join(breadcrumbs));
+            values.put(IS_TOP_LEVEL, SearchTextNormalizer.sameText(dataRow.updatedTitle,
+                    screenTitle) ? 1 : 0);
+            final long docId = database.insertOrThrow(indexTable, null, values);
 
-            database.replaceOrThrow(TABLE_PREFS_INDEX, null, values);
+            final ContentValues text = new ContentValues();
+            text.put(IndexDatabaseHelper.FtsColumns.DOCID, docId);
+            text.put(IndexDatabaseHelper.FtsColumns.TITLE_NORM, titleNorm);
+            text.put(IndexDatabaseHelper.FtsColumns.BREADCRUMBS_NORM,
+                    SearchTextNormalizer.normalizeForIndex(BreadcrumbResolver.searchableText(
+                            breadcrumbs, dataRow.updatedTitle)));
+            text.put(IndexDatabaseHelper.FtsColumns.KEYWORDS_NORM,
+                    SearchTextNormalizer.normalizeForIndex(dataRow.spaceDelimitedKeywords));
+            text.put(IndexDatabaseHelper.FtsColumns.ENTRIES_NORM,
+                    SearchTextNormalizer.normalizeForIndex(dataRow.entries));
+            text.put(IndexDatabaseHelper.FtsColumns.SUMMARY_NORM,
+                    SearchTextNormalizer.normalizeForIndex(dataRow.updatedSummaryOn));
+            database.insertOrThrow(ftsTable, null, text);
         }
     }
 
@@ -264,6 +382,8 @@ public class DatabaseIndexingManager {
      * Upholds the validity of enabled data for the user.
      * All rows which are enabled but are now flagged with non-indexable keys will become disabled.
      * All rows which are disabled but no longer a non-indexable key will become enabled.
+     * Rows of an authority without non-indexable keys are left as they are, because the keys
+     * may have come from an unrecognized authority and should not be surfaced as results.
      *
      * @param database         The database to validate.
      * @param nonIndexableKeys A map between authority and the set of non-indexable keys for it.
@@ -271,59 +391,96 @@ public class DatabaseIndexingManager {
     @VisibleForTesting
     void updateDataInDatabase(SQLiteDatabase database,
             Map<String, Set<String>> nonIndexableKeys) {
-        final String whereEnabled = ENABLED + " = 1";
-        final String whereDisabled = ENABLED + " = 0";
-
-        final Cursor enabledResults = database.query(TABLE_PREFS_INDEX, SELECT_COLUMNS,
-                whereEnabled, null, null, null, null);
-
-        final ContentValues enabledToDisabledValue = new ContentValues();
-        enabledToDisabledValue.put(ENABLED, 0);
-
-        String authority;
-        // TODO Refactor: Move these two loops into one method.
-        while (enabledResults.moveToNext()) {
-            authority = enabledResults.getString(enabledResults.getColumnIndexOrThrow(
-                    DATA_AUTHORITY));
-            final String key = enabledResults.getString(enabledResults.getColumnIndexOrThrow(
-                    DATA_KEY_REF));
-            final Set<String> authorityKeys = nonIndexableKeys.get(authority);
-
-            // The indexed item is set to Enabled but is now non-indexable
-            if (authorityKeys != null && authorityKeys.contains(key)) {
-                final String whereClause = getKeyWhereClause(key);
-                database.update(TABLE_PREFS_INDEX, enabledToDisabledValue, whereClause, null);
+        final String[] columns = {DOCID, DATA_AUTHORITY, DATA_KEY_REF, ENABLED};
+        final List<Long> toEnable = new ArrayList<>();
+        final List<Long> toDisable = new ArrayList<>();
+        try (Cursor cursor = database.query(TABLE_PREFS_INDEX, columns, null, null, null, null,
+                null)) {
+            while (cursor.moveToNext()) {
+                final Set<String> authorityKeys = nonIndexableKeys.get(cursor.getString(1));
+                if (authorityKeys == null) {
+                    continue;
+                }
+                final boolean enabled = cursor.getInt(3) == 1;
+                final boolean indexable = !authorityKeys.contains(cursor.getString(2));
+                if (enabled && !indexable) {
+                    toDisable.add(cursor.getLong(0));
+                } else if (!enabled && indexable) {
+                    toEnable.add(cursor.getLong(0));
+                }
             }
         }
-        enabledResults.close();
-
-        final Cursor disabledResults = database.query(TABLE_PREFS_INDEX, SELECT_COLUMNS,
-                whereDisabled, null, null, null, null);
-
-        final ContentValues disabledToEnabledValue = new ContentValues();
-        disabledToEnabledValue.put(ENABLED, 1);
-
-        while (disabledResults.moveToNext()) {
-            authority = disabledResults.getString(disabledResults.getColumnIndexOrThrow(
-                    DATA_AUTHORITY));
-
-            final String key = disabledResults.getString(disabledResults.getColumnIndexOrThrow(
-                    DATA_KEY_REF));
-            final Set<String> authorityKeys = nonIndexableKeys.get(authority);
-
-            // The indexed item is set to Disabled but is no longer non-indexable.
-            // We do not enable keys when authorityKeys is null because it means the keys came
-            // from an unrecognized authority and therefore should not be surfaced as results.
-            if (authorityKeys != null && !authorityKeys.contains(key)) {
-                final String whereClause = getKeyWhereClause(key);
-                database.update(TABLE_PREFS_INDEX, disabledToEnabledValue, whereClause, null);
-            }
-        }
-        disabledResults.close();
+        setEnabled(database, toDisable, false);
+        setEnabled(database, toEnable, true);
     }
 
-    private String getKeyWhereClause(String key) {
-        return IndexDatabaseHelper.IndexColumns.DATA_KEY_REF + " = \"" + key + "\"";
+    private static void setEnabled(SQLiteDatabase database, List<Long> docIds, boolean enabled) {
+        final ContentValues values = new ContentValues();
+        values.put(ENABLED, enabled ? 1 : 0);
+        final String where = DOCID + " = ?";
+        for (Long docId : docIds) {
+            database.update(TABLE_PREFS_INDEX, values, where, new String[] {docId.toString()});
+        }
+    }
+
+    /**
+     * Replaces the dynamic rows with this session's dynamic_indexables_raw rows, filtered by
+     * {@link DynamicRowFilter} against the static index. Rows of providers whose query failed
+     * this session are kept.
+     */
+    private void updateDynamicDataInDatabase(SQLiteDatabase database, PreIndexData preIndexData,
+            BreadcrumbResolver breadcrumbs, boolean highlightableMenu) {
+        if (mConverter == null) {
+            mConverter = getIndexDataConverter();
+        }
+        List<IndexData> rows = DynamicRowFilter.filter(
+                mConverter.convertDynamicRawData(preIndexData),
+                row -> row.key, row -> row.updatedTitle,
+                loadStaticKeys(database), loadEnabledStaticTitles(database));
+        if (highlightableMenu) {
+            rows = updateIndexDataPayload(mContext, rows);
+        }
+
+        final Set<String> keptAuthorities = preIndexData.getDynamicDataFailedAuthorities();
+        if (keptAuthorities.isEmpty()) {
+            database.delete(TABLE_DYNAMIC_PREFS_FTS, null, null);
+            database.delete(TABLE_DYNAMIC_PREFS_INDEX, null, null);
+        } else {
+            final String[] args = keptAuthorities.toArray(new String[0]);
+            final String replaced = DATA_AUTHORITY + " IS NULL OR " + DATA_AUTHORITY + " NOT IN ("
+                    + TextUtils.join(",", Collections.nCopies(args.length, "?")) + ")";
+            database.delete(TABLE_DYNAMIC_PREFS_FTS, IndexDatabaseHelper.FtsColumns.DOCID
+                    + " IN (SELECT " + DOCID + " FROM " + TABLE_DYNAMIC_PREFS_INDEX + " WHERE "
+                    + replaced + ")", args);
+            database.delete(TABLE_DYNAMIC_PREFS_INDEX, replaced, args);
+        }
+        insertIndexData(database, TABLE_DYNAMIC_PREFS_INDEX, TABLE_DYNAMIC_PREFS_FTS, rows,
+                breadcrumbs);
+        if (DEBUG) {
+            Log.d(TAG, "Indexed " + rows.size() + " dynamic rows");
+        }
+    }
+
+    private static Set<String> loadStaticKeys(SQLiteDatabase database) {
+        final Set<String> keys = new HashSet<>();
+        try (Cursor cursor = database.query(TABLE_PREFS_INDEX, new String[] {DATA_KEY_REF},
+                null, null, null, null, null)) {
+            while (cursor.moveToNext()) {
+                keys.add(cursor.getString(0));
+            }
+        }
+        return keys;
+    }
+
+    private static Set<String> loadEnabledStaticTitles(SQLiteDatabase database) {
+        final Set<String> titles = new HashSet<>();
+        try (Cursor cursor = database.query(TABLE_PREFS_INDEX, new String[] {DATA_TITLE},
+                ENABLED + " = 1", null, null, null, null)) {
+            while (cursor.moveToNext()) {
+                titles.add(SearchTextNormalizer.normalizeForCompare(cursor.getString(0)));
+            }
+        }
+        return titles;
     }
 
     private SQLiteDatabase getWritableDatabase() {
@@ -362,12 +519,20 @@ public class DatabaseIndexingManager {
         protected void onPreExecute() {
             mIndexStartTime = System.currentTimeMillis();
             mIsIndexingComplete.set(false);
+            mIsIndexReady.set(false);
         }
 
         @Override
         protected Void doInBackground(Void... voids) {
-            performIndexing();
+            performIndexing(() -> publishProgress());
             return null;
+        }
+
+        @Override
+        protected void onProgressUpdate(Void... values) {
+            if (mCallback != null) {
+                mCallback.onIndexReady();
+            }
         }
 
         @Override

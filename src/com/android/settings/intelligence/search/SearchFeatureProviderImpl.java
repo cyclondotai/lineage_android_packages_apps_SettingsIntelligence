@@ -75,7 +75,7 @@ public class SearchFeatureProviderImpl implements SearchFeatureProvider {
     }
 
     @Override
-    public DatabaseIndexingManager getIndexingManager(Context context) {
+    public synchronized DatabaseIndexingManager getIndexingManager(Context context) {
         if (mDatabaseIndexingManager == null) {
             mDatabaseIndexingManager = new DatabaseIndexingManager(context.getApplicationContext());
         }
@@ -83,7 +83,7 @@ public class SearchFeatureProviderImpl implements SearchFeatureProvider {
     }
 
     @Override
-    public SiteMapManager getSiteMapManager() {
+    public synchronized SiteMapManager getSiteMapManager() {
         if (mSiteMapManager == null) {
             mSiteMapManager = new SiteMapManager();
         }
@@ -93,6 +93,11 @@ public class SearchFeatureProviderImpl implements SearchFeatureProvider {
     @Override
     public boolean isIndexingComplete(Context context) {
         return getIndexingManager(context).isIndexingComplete();
+    }
+
+    @Override
+    public boolean isIndexReady(Context context) {
+        return getIndexingManager(context).isIndexReady();
     }
 
     @Override

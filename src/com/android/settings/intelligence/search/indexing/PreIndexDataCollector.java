@@ -101,6 +101,15 @@ public class PreIndexDataCollector {
                 Log.d(TAG, "performIndexing update non-indexable for package " + packageName
                         + " took time: " + nonIndexableTime);
             }
+
+            // Dynamic rows (dashboard tiles, accounts, modes, Catalyst screens) change between
+            // sessions, so they are collected every session, like non-indexable keys.
+            final long dynamicStartTime = System.currentTimeMillis();
+            addDynamicIndexablesFromRemoteProvider(packageName, authority);
+            if (SearchFeatureProvider.DEBUG) {
+                Log.d(TAG, "performIndexing dynamic raw data for package " + packageName
+                        + " took time: " + (System.currentTimeMillis() - dynamicStartTime));
+            }
         }
 
         return mIndexData;
@@ -125,6 +134,38 @@ public class PreIndexDataCollector {
         } catch (PackageManager.NameNotFoundException e) {
             Log.w(TAG, "Could not create context for " + packageName + ": "
                     + Log.getStackTraceString(e));
+        }
+    }
+
+    /**
+     * Adds the provider's dynamic_indexables_raw rows. Providers that do not serve the path
+     * answer with an exception: they have no dynamic rows. No cursor (the provider's default, or
+     * a provider that died) or any other failure keeps the provider's rows from the previous
+     * session, so a hiccup does not empty them.
+     */
+    private void addDynamicIndexablesFromRemoteProvider(String packageName, String authority) {
+        try {
+            final Context context = mContext.createPackageContext(packageName, 0);
+            final Cursor cursor = context.getContentResolver().query(
+                    buildUriForDynamicRawData(authority),
+                    SearchIndexablesContract.INDEXABLES_RAW_COLUMNS, null, null, null);
+            if (cursor == null) {
+                Log.d(TAG, "No dynamic raw data cursor from " + authority);
+                mIndexData.addDynamicDataFailure(authority);
+                return;
+            }
+            mIndexData.addDynamicDataToUpdate(authority,
+                    readRawData(context, packageName, cursor));
+        } catch (UnsupportedOperationException | IllegalArgumentException
+                | SecurityException e) {
+            Log.d(TAG, "No dynamic raw data from " + authority + ": " + e);
+            mIndexData.addDynamicDataToUpdate(authority, Collections.emptyList());
+        } catch (PackageManager.NameNotFoundException e) {
+            Log.w(TAG, "Could not create context for " + packageName + ": " + e);
+            mIndexData.addDynamicDataToUpdate(authority, Collections.emptyList());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not read dynamic raw data from " + authority, e);
+            mIndexData.addDynamicDataFailure(authority);
         }
     }
 
@@ -201,6 +242,12 @@ public class PreIndexDataCollector {
                 SearchIndexablesContract.INDEXABLES_RAW_PATH);
     }
 
+    @VisibleForTesting
+    Uri buildUriForDynamicRawData(String authority) {
+        return Uri.parse("content://" + authority + "/" +
+                SearchIndexablesContract.DYNAMIC_INDEXABLES_RAW_PATH);
+    }
+
     private Uri buildUriForNonIndexableKeys(String authority) {
         return Uri.parse("content://" + authority + "/" +
                 SearchIndexablesContract.NON_INDEXABLES_KEYS_PATH);
@@ -216,13 +263,18 @@ public class PreIndexDataCollector {
             Uri uri, String[] projection) {
         final ContentResolver resolver = packageContext.getContentResolver();
         final Cursor cursor = resolver.query(uri, projection, null, null, null);
-        List<SearchIndexableRaw> rawData = new ArrayList<>();
 
         if (cursor == null) {
             Log.w(TAG, "Cannot add index data for Uri: " + uri.toString());
-            return rawData;
+            return new ArrayList<>();
         }
+        return readRawData(packageContext, packageName, cursor);
+    }
 
+    /** Reads and closes a cursor of {@link SearchIndexablesContract#INDEXABLES_RAW_COLUMNS}. */
+    private static List<SearchIndexableRaw> readRawData(Context packageContext,
+            String packageName, Cursor cursor) {
+        List<SearchIndexableRaw> rawData = new ArrayList<>();
         try {
             final int count = cursor.getCount();
             if (count > 0) {
