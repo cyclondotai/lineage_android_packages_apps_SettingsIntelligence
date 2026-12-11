@@ -69,6 +69,12 @@ public class SearchResult implements Comparable<SearchResult> {
     public final int rank;
 
     /**
+     * Continuous relevance score of a Settings result, higher is better; orders results of
+     * equal {@link #rank}. 0 for results that are not scored.
+     */
+    public final float score;
+
+    /**
      * Identifier for the recycler view adapter.
      */
     @ResultPayload.PayloadType
@@ -95,6 +101,7 @@ public class SearchResult implements Comparable<SearchResult> {
         summary = builder.mSummary;
         breadcrumbs = builder.mBreadcrumbs;
         rank = builder.mRank;
+        score = builder.mScore;
         icon = builder.mIcon;
         payload = builder.mResultPayload;
         viewType = payload.getType();
@@ -105,7 +112,8 @@ public class SearchResult implements Comparable<SearchResult> {
         if (searchResult == null) {
             return -1;
         }
-        return this.rank - searchResult.rank;
+        final int byRank = this.rank - searchResult.rank;
+        return byRank != 0 ? byRank : Float.compare(searchResult.score, this.score);
     }
 
     @Override
@@ -129,6 +137,7 @@ public class SearchResult implements Comparable<SearchResult> {
         private CharSequence mSummary;
         private List<String> mBreadcrumbs;
         private int mRank = 42;
+        private float mScore;
         private ResultPayload mResultPayload;
         private Drawable mIcon;
         private String mDataKey;
@@ -152,6 +161,11 @@ public class SearchResult implements Comparable<SearchResult> {
             if (rank >= 0 && rank <= 9) {
                 mRank = rank;
             }
+            return this;
+        }
+
+        public Builder setScore(float score) {
+            mScore = score;
             return this;
         }
 

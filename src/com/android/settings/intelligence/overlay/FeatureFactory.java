@@ -36,9 +36,9 @@ public abstract class FeatureFactory {
     /**
      * Returns a factory for creating feature controllers. Creates the factory if it does not
      * already exist. Uses the value of {@link R.string#config_featureFactory} to instantiate
-     * a factory implementation.
+     * a factory implementation. Synchronized: the search provider calls it on binder threads.
      */
-    public static FeatureFactory get(Context context) {
+    public static synchronized FeatureFactory get(Context context) {
         if (sFactory != null) {
             return sFactory;
         }

@@ -114,6 +114,29 @@ public class IndexDataConverter {
     }
 
     /**
+     * Return the providers' dynamic_indexables_raw rows converted into {@link IndexData}, in
+     * provider order, disabled where they are non-indexable keys. Their intents are built like
+     * static raw rows: a fragment trampoline for rows with a class name and no intent action,
+     * and a direct intent for rows with an intent action (Catalyst "CS:" rows).
+     */
+    public List<IndexData> convertDynamicRawData(PreIndexData preIndexData) {
+        final Map<String, Set<String>> nonIndexableKeys = preIndexData.getNonIndexableKeys();
+        final List<IndexData> indexData = new ArrayList<>();
+        for (Map.Entry<String, List<SearchIndexableRaw>> entry
+                : preIndexData.getDynamicDataToUpdate().entrySet()) {
+            final String authority = entry.getKey();
+            final Set<String> authorityNonIndexableKeys = nonIndexableKeys.get(authority);
+            for (SearchIndexableRaw raw : entry.getValue()) {
+                final IndexData converted = convertRaw(authority, raw, authorityNonIndexableKeys);
+                if (converted != null) {
+                    indexData.add(converted);
+                }
+            }
+        }
+        return indexData;
+    }
+
+    /**
      * Returns a full list of site map pairs based on metadata from all data sources.
      *
      * The content schema follows {@link IndexDatabaseHelper.Tables#TABLE_SITE_MAP}

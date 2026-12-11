@@ -40,7 +40,10 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
     private static final String TAG = "IndexDatabaseHelper";
 
     private static final String DATABASE_NAME = "search_index.db";
-    private static final int DATABASE_VERSION = 121;
+    // 122: prefs_index became a plain table with breadcrumbs and is_top_level, searched through
+    // the text-only FTS4 table prefs_fts; dynamic_prefs_index/dynamic_prefs_fts hold the rows of
+    // dynamic_indexables_raw, refreshed every search session.
+    private static final int DATABASE_VERSION = 122;
 
     @VisibleForTesting
     static final String SHARED_PREFS_TAG = "indexing_manager";
@@ -48,13 +51,22 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
     private static final String PREF_KEY_INDEXED_PROVIDERS = "indexed_providers";
 
     public interface Tables {
+        /** Static index rows: everything about a setting except its searchable text. */
         String TABLE_PREFS_INDEX = "prefs_index";
+        /** Searchable text of {@link #TABLE_PREFS_INDEX} rows, by the same docid. */
+        String TABLE_PREFS_FTS = "prefs_fts";
+        /** Rows of the providers' dynamic_indexables_raw, replaced every search session. */
+        String TABLE_DYNAMIC_PREFS_INDEX = "dynamic_prefs_index";
+        /** Searchable text of {@link #TABLE_DYNAMIC_PREFS_INDEX} rows, by the same docid. */
+        String TABLE_DYNAMIC_PREFS_FTS = "dynamic_prefs_fts";
         String TABLE_SITE_MAP = "site_map";
         String TABLE_META_INDEX = "meta_index";
         String TABLE_SAVED_QUERIES = "saved_queries";
     }
 
     public interface IndexColumns {
+        /** The row id, shared with the row's FTS4 text. */
+        String DOCID = "docid";
         String DATA_TITLE = "data_title";
         String DATA_TITLE_NORMALIZED = "data_title_normalized";
         String DATA_SUMMARY_ON = "data_summary_on";
@@ -76,6 +88,23 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
         String PAYLOAD_TYPE = "payload_type";
         String PAYLOAD = "payload";
         String TOP_LEVEL_MENU_KEY = "top_level_menu_key";
+        /** The screens leading to the setting, " > " joined, its own screen last. */
+        String BREADCRUMBS = "breadcrumbs";
+        /** 1 when the row is its screen's own entry: its title is the screen title. */
+        String IS_TOP_LEVEL = "is_top_level";
+    }
+
+    /**
+     * Columns of the text-only FTS4 tables: normalized, space-separated tokens from
+     * SearchTextNormalizer, so a MATCH never sees package, class, intent or payload data.
+     */
+    public interface FtsColumns {
+        String DOCID = "docid";
+        String TITLE_NORM = "title_norm";
+        String BREADCRUMBS_NORM = "breadcrumbs_norm";
+        String KEYWORDS_NORM = "keywords_norm";
+        String ENTRIES_NORM = "entries_norm";
+        String SUMMARY_NORM = "summary_norm";
     }
 
     public interface MetaColumns {
@@ -96,51 +125,60 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
         String HIGHLIGHTABLE_MENU_KEY = "highlightable_menu_key";
     }
 
-    private static final String CREATE_INDEX_TABLE =
-            "CREATE VIRTUAL TABLE " + Tables.TABLE_PREFS_INDEX + " USING fts4" +
-                    "(" +
-                    IndexColumns.DATA_TITLE +
-                    ", " +
-                    IndexColumns.DATA_TITLE_NORMALIZED +
-                    ", " +
-                    IndexColumns.DATA_SUMMARY_ON +
-                    ", " +
-                    IndexColumns.DATA_SUMMARY_ON_NORMALIZED +
-                    ", " +
-                    IndexColumns.DATA_SUMMARY_OFF +
-                    ", " +
-                    IndexColumns.DATA_SUMMARY_OFF_NORMALIZED +
-                    ", " +
-                    IndexColumns.DATA_ENTRIES +
-                    ", " +
-                    IndexColumns.DATA_KEYWORDS +
-                    ", " +
-                    IndexColumns.DATA_PACKAGE +
-                    ", " +
-                    IndexColumns.DATA_AUTHORITY +
-                    ", " +
-                    IndexColumns.SCREEN_TITLE +
-                    ", " +
-                    IndexColumns.CLASS_NAME +
-                    ", " +
-                    IndexColumns.ICON +
-                    ", " +
-                    IndexColumns.INTENT_ACTION +
-                    ", " +
-                    IndexColumns.INTENT_TARGET_PACKAGE +
-                    ", " +
-                    IndexColumns.INTENT_TARGET_CLASS +
-                    ", " +
-                    IndexColumns.ENABLED +
-                    ", " +
-                    IndexColumns.DATA_KEY_REF +
-                    ", " +
-                    IndexColumns.PAYLOAD_TYPE +
-                    ", " +
-                    IndexColumns.PAYLOAD +
-                    ", " +
-                    IndexColumns.TOP_LEVEL_MENU_KEY +
-                    ");";
+    private static String createIndexTable(String table) {
+        return "CREATE TABLE " + table +
+                "(" +
+                IndexColumns.DOCID + " INTEGER PRIMARY KEY, " +
+                IndexColumns.DATA_TITLE + " TEXT, " +
+                IndexColumns.DATA_TITLE_NORMALIZED + " TEXT, " +
+                IndexColumns.DATA_SUMMARY_ON + " TEXT, " +
+                IndexColumns.DATA_SUMMARY_ON_NORMALIZED + " TEXT, " +
+                IndexColumns.DATA_SUMMARY_OFF + " TEXT, " +
+                IndexColumns.DATA_SUMMARY_OFF_NORMALIZED + " TEXT, " +
+                IndexColumns.DATA_ENTRIES + " TEXT, " +
+                IndexColumns.DATA_KEYWORDS + " TEXT, " +
+                IndexColumns.DATA_PACKAGE + " TEXT, " +
+                IndexColumns.DATA_AUTHORITY + " TEXT, " +
+                IndexColumns.SCREEN_TITLE + " TEXT, " +
+                IndexColumns.CLASS_NAME + " TEXT, " +
+                IndexColumns.ICON + " INTEGER, " +
+                IndexColumns.INTENT_ACTION + " TEXT, " +
+                IndexColumns.INTENT_TARGET_PACKAGE + " TEXT, " +
+                IndexColumns.INTENT_TARGET_CLASS + " TEXT, " +
+                IndexColumns.ENABLED + " INTEGER, " +
+                IndexColumns.DATA_KEY_REF + " TEXT, " +
+                IndexColumns.PAYLOAD_TYPE + " INTEGER, " +
+                IndexColumns.PAYLOAD + " BLOB, " +
+                IndexColumns.TOP_LEVEL_MENU_KEY + " TEXT, " +
+                IndexColumns.BREADCRUMBS + " TEXT, " +
+                IndexColumns.IS_TOP_LEVEL + " INTEGER" +
+                ")";
+    }
+
+    private static String createFtsTable(String table) {
+        return "CREATE VIRTUAL TABLE " + table + " USING fts4" +
+                "(" +
+                FtsColumns.TITLE_NORM + ", " +
+                FtsColumns.BREADCRUMBS_NORM + ", " +
+                FtsColumns.KEYWORDS_NORM + ", " +
+                FtsColumns.ENTRIES_NORM + ", " +
+                FtsColumns.SUMMARY_NORM +
+                ")";
+    }
+
+    @VisibleForTesting
+    static final String CREATE_INDEX_TABLE = createIndexTable(Tables.TABLE_PREFS_INDEX);
+    @VisibleForTesting
+    static final String CREATE_INDEX_KEY_INDEX =
+            "CREATE INDEX prefs_index_key ON " + Tables.TABLE_PREFS_INDEX
+                    + "(" + IndexColumns.DATA_KEY_REF + ")";
+    @VisibleForTesting
+    static final String CREATE_FTS_TABLE = createFtsTable(Tables.TABLE_PREFS_FTS);
+    @VisibleForTesting
+    static final String CREATE_DYNAMIC_INDEX_TABLE =
+            createIndexTable(Tables.TABLE_DYNAMIC_PREFS_INDEX);
+    @VisibleForTesting
+    static final String CREATE_DYNAMIC_FTS_TABLE = createFtsTable(Tables.TABLE_DYNAMIC_PREFS_FTS);
 
     private static final String CREATE_META_TABLE =
             "CREATE TABLE " + Tables.TABLE_META_INDEX +
@@ -190,6 +228,8 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
     public IndexDatabaseHelper(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
         mContext = context.getApplicationContext();
+        // Searches read the last committed index while a session's refresh transaction runs.
+        setWriteAheadLoggingEnabled(true);
     }
 
     @Override
@@ -199,6 +239,10 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
 
     private void bootstrapDB(SQLiteDatabase db) {
         db.execSQL(CREATE_INDEX_TABLE);
+        db.execSQL(CREATE_INDEX_KEY_INDEX);
+        db.execSQL(CREATE_FTS_TABLE);
+        db.execSQL(CREATE_DYNAMIC_INDEX_TABLE);
+        db.execSQL(CREATE_DYNAMIC_FTS_TABLE);
         db.execSQL(CREATE_META_TABLE);
         db.execSQL(CREATE_SAVED_QUERIES_TABLE);
         db.execSQL(CREATE_SITE_MAP_TABLE);
@@ -244,8 +288,14 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
                 .edit()
                 .clear()
                 .commit();
-        dropTables(db);
-        bootstrapDB(db);
+        db.beginTransaction();
+        try {
+            dropTables(db);
+            bootstrapDB(db);
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private String getBuildVersion(SQLiteDatabase db) {
@@ -305,6 +355,7 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
                         DEVICE_POLICY_RESOURCES_VERSION_KEY, () -> null);
         context.getSharedPreferences(SHARED_PREFS_TAG, Context.MODE_PRIVATE)
                 .edit()
+                .clear()
                 .putBoolean(localeStr, true)
                 .putBoolean(fingerprint, true)
                 .putString(PREF_KEY_INDEXED_PROVIDERS, providerVersionedNames)
@@ -349,6 +400,9 @@ public class IndexDatabaseHelper extends SQLiteOpenHelper {
     private void dropTables(SQLiteDatabase db) {
         db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_META_INDEX);
         db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_PREFS_INDEX);
+        db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_PREFS_FTS);
+        db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_DYNAMIC_PREFS_INDEX);
+        db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_DYNAMIC_PREFS_FTS);
         db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_SAVED_QUERIES);
         db.execSQL("DROP TABLE IF EXISTS " + Tables.TABLE_SITE_MAP);
     }

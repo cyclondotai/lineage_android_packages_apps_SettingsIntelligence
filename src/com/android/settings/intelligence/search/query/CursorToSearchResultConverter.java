@@ -16,13 +16,9 @@
 
 package com.android.settings.intelligence.search.query;
 
-import static com.android.settings.intelligence.search.query.DatabaseResultTask.BASE_RANKS;
-import static com.android.settings.intelligence.search.SearchResult.TOP_RANK;
-
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
-import android.database.Cursor;
 import android.graphics.drawable.Drawable;
 import android.os.BadParcelableException;
 import android.text.TextUtils;
@@ -33,23 +29,21 @@ import com.android.settings.intelligence.R;
 import com.android.settings.intelligence.search.ResultPayload;
 import com.android.settings.intelligence.search.ResultPayloadUtils;
 import com.android.settings.intelligence.search.SearchResult;
-import com.android.settings.intelligence.search.indexing.IndexDatabaseHelper;
-import com.android.settings.intelligence.search.sitemap.SiteMapManager;
+import com.android.settings.intelligence.search.indexing.BreadcrumbResolver;
 
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
- * Controller to Build search results from {@link Cursor} Objects.
+ * Controller to Build search results from Settings index search hits.
  *
- * Each converted {@link Cursor} has the following fields:
+ * Each converted hit has the following fields:
  * - String Title
  * - String Summary
- * - int rank
+ * - List of breadcrumbs, stored with the row at index time
+ * - float score, which orders the results
  * - {@link Drawable} icon
  * - {@link ResultPayload} payload
  */
@@ -57,40 +51,21 @@ public class CursorToSearchResultConverter {
 
     private static final String TAG = "CursorConverter";
 
+    /** Rank of every Settings result; they are ordered by {@link SearchResult#score}. */
+    static final int DATABASE_RESULT_RANK = 1;
+
     private final Context mContext;
-
-    private final int LONG_TITLE_LENGTH = 20;
-
-    private static final String[] allowList = {
-            "main_toggle_wifi",
-            "main_toggle_bluetooth",
-            "main_toggle_bluetooth_obsolete",
-            "toggle_airplane",
-            "tether_settings",
-            "battery_saver",
-            "toggle_nfc",
-            "restrict_background",
-            "data_usage_enable",
-            "button_roaming_key",
-    };
-    private static final Set<String> prioritySettings = new HashSet(Arrays.asList(allowList));
-
 
     public CursorToSearchResultConverter(Context context) {
         mContext = context;
     }
 
-    public Set<SearchResult> convertCursor(Cursor cursorResults, int baseRank,
-            SiteMapManager siteMapManager) {
-        if (cursorResults == null) {
-            return null;
-        }
+    /** Search results for the hits, in the same order. */
+    public List<SearchResult> convertHits(List<SettingsSearchEngine.SearchHit> hits) {
         final Map<String, Context> contextMap = new HashMap<>();
-        final Set<SearchResult> results = new HashSet<>();
-
-        while (cursorResults.moveToNext()) {
-            SearchResult result = buildSingleSearchResultFromCursor(siteMapManager,
-                    contextMap, cursorResults, baseRank);
+        final List<SearchResult> results = new ArrayList<>(hits.size());
+        for (SettingsSearchEngine.SearchHit hit : hits) {
+            final SearchResult result = buildSearchResult(contextMap, hit);
             if (result != null) {
                 results.add(result);
             }
@@ -119,46 +94,32 @@ public class CursorToSearchResultConverter {
         return null;
     }
 
-    private SearchResult buildSingleSearchResultFromCursor(SiteMapManager siteMapManager,
-            Map<String, Context> contextMap, Cursor cursor, int baseRank) {
-        final String pkgName = cursor.getString(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.DATA_PACKAGE));
-        final String title = cursor.getString(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.DATA_TITLE));
-        final String summaryOn = cursor.getString(cursor.getColumnIndex(
-                IndexDatabaseHelper.IndexColumns.DATA_SUMMARY_ON));
-        final String key = cursor.getString(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.DATA_KEY_REF));
-        final String iconResStr = cursor.getString(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.ICON));
-        final int payloadType = cursor.getInt(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.PAYLOAD_TYPE));
-        final byte[] marshalledPayload = cursor.getBlob(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.PAYLOAD));
-        final ResultPayload payload = getUnmarshalledPayload(marshalledPayload, payloadType);
-
-        final List<String> breadcrumbs = getBreadcrumbs(siteMapManager, cursor);
-        final int rank = getRank(title, baseRank, key);
-        final Drawable icon = getIconForPackage(contextMap, pkgName, iconResStr);
+    private SearchResult buildSearchResult(Map<String, Context> contextMap,
+            SettingsSearchEngine.SearchHit hit) {
+        final SearchIndexRow row = hit.row;
+        final ResultPayload payload = row.payload == null ? null
+                : getUnmarshalledPayload(row.payload, row.payloadType);
+        if (payload == null) {
+            Log.w(TAG, "Skipping result without a payload: " + row.dataKey);
+            return null;
+        }
+        final Drawable icon = getIconForPackage(contextMap, row.packageName, row.iconResId);
 
         final SearchResult.Builder builder = new SearchResult.Builder()
-                .setDataKey(key)
-                .setTitle(title)
-                .setSummary(summaryOn)
-                .addBreadcrumbs(breadcrumbs)
-                .setRank(rank)
+                .setDataKey(row.dataKey)
+                .setTitle(row.title)
+                .setSummary(row.summary)
+                .addBreadcrumbs(BreadcrumbResolver.split(row.breadcrumbs))
+                .setRank(DATABASE_RESULT_RANK)
+                .setScore(hit.score)
                 .setIcon(icon)
                 .setPayload(payload);
         return builder.build();
     }
 
     private Drawable getIconForPackage(Map<String, Context> contextMap, String pkgName,
-            String iconResStr) {
-        if (TextUtils.isEmpty(pkgName)) {
-            return null;
-        }
-        final int iconId = TextUtils.isEmpty(iconResStr) ? 0 : Integer.parseInt(iconResStr);
-        if (iconId == 0) {
+            int iconId) {
+        if (TextUtils.isEmpty(pkgName) || iconId == 0) {
             return null;
         }
         Context packageContext = contextMap.get(pkgName);
@@ -183,39 +144,5 @@ public class CursorToSearchResultConverter {
             Log.w(TAG, "Cannot get icon, pkg/id :" + pkgName + "/" + iconId);
             return null;
         }
-    }
-
-    private List<String> getBreadcrumbs(SiteMapManager siteMapManager, Cursor cursor) {
-        final String screenTitle = cursor.getString(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.SCREEN_TITLE));
-        final String screenClass = cursor.getString(cursor.getColumnIndexOrThrow(
-                IndexDatabaseHelper.IndexColumns.CLASS_NAME));
-        return siteMapManager == null ? null : siteMapManager.buildBreadCrumb(mContext,
-                screenClass, screenTitle);
-    }
-
-    /**
-     * Uses the breadcrumbs to determine the offset to the base rank.
-     * There are three checks
-     * A) If the result is prioritized and the highest base level
-     * B) If the query matches the highest level menu title
-     * C) If the query is longer than 20
-     *
-     * If the query matches A, set it to TOP_RANK
-     * If the query matches B, the offset is 0.
-     * If the query matches C, the offset is 1
-     *
-     * @param title    of the result.
-     * @param baseRank of the result. Lower if it's a better result.
-     */
-    private int getRank(String title, int baseRank, String key) {
-        // The result can only be prioritized if it is a top ranked result.
-        if (prioritySettings.contains(key) && baseRank < BASE_RANKS[1]) {
-            return TOP_RANK;
-        }
-        if (title.length() > LONG_TITLE_LENGTH) {
-            return baseRank + 1;
-        }
-        return baseRank;
     }
 }

@@ -25,4 +25,13 @@ public interface IndexingCallback {
      * Called when Indexing is finished.
      */
     void onIndexingFinished();
+
+    /**
+     * Called on the main thread when an index from an earlier session is known to be on disk,
+     * before this session's refresh of dynamic rows and non-indexable keys finishes: queries can
+     * run against it now, and {@link #onIndexingFinished()} follows once the refresh is done.
+     * Not called while a first or full index is built.
+     */
+    default void onIndexReady() {
+    }
 }

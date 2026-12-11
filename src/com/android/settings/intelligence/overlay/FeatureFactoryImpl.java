@@ -34,7 +34,7 @@ public class FeatureFactoryImpl extends FeatureFactory {
     protected SearchFeatureProvider mSearchFeatureProvider;
 
     @Override
-    public MetricsFeatureProvider metricsFeatureProvider(Context context) {
+    public synchronized MetricsFeatureProvider metricsFeatureProvider(Context context) {
         if (mMetricsFeatureProvider == null) {
             mMetricsFeatureProvider = new MetricsFeatureProvider(context.getApplicationContext());
         }
@@ -42,7 +42,7 @@ public class FeatureFactoryImpl extends FeatureFactory {
     }
 
     @Override
-    public SuggestionFeatureProvider suggestionFeatureProvider() {
+    public synchronized SuggestionFeatureProvider suggestionFeatureProvider() {
         if (mSuggestionFeatureProvider == null) {
             mSuggestionFeatureProvider = new SuggestionFeatureProvider();
         }
@@ -50,7 +50,7 @@ public class FeatureFactoryImpl extends FeatureFactory {
     }
 
     @Override
-    public ExperimentFeatureProvider experimentFeatureProvider() {
+    public synchronized ExperimentFeatureProvider experimentFeatureProvider() {
         if (mExperimentFeatureProvider == null) {
             mExperimentFeatureProvider = new ExperimentFeatureProvider();
         }
@@ -58,7 +58,7 @@ public class FeatureFactoryImpl extends FeatureFactory {
     }
 
     @Override
-    public SearchFeatureProvider searchFeatureProvider() {
+    public synchronized SearchFeatureProvider searchFeatureProvider() {
         if (mSearchFeatureProvider == null) {
             mSearchFeatureProvider = new SearchFeatureProviderImpl();
         }

@@ -59,7 +59,6 @@ import com.android.settings.intelligence.search.SearchFeatureProvider;
 import com.android.settings.intelligence.search.SearchIndexableRaw;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -69,8 +68,6 @@ import java.util.Set;
 public class PreIndexDataCollector {
 
     private static final String TAG = "IndexableDataCollector";
-
-    private static final List<String> EMPTY_LIST = Collections.emptyList();
 
     private Context mContext;
 
@@ -101,6 +98,15 @@ public class PreIndexDataCollector {
                 Log.d(TAG, "performIndexing update non-indexable for package " + packageName
                         + " took time: " + nonIndexableTime);
             }
+
+            // Dynamic rows (dashboard tiles, accounts, modes, Catalyst screens) change between
+            // sessions, so they are collected every session, like non-indexable keys.
+            final long dynamicStartTime = System.currentTimeMillis();
+            addDynamicIndexablesFromRemoteProvider(packageName, authority);
+            if (SearchFeatureProvider.DEBUG) {
+                Log.d(TAG, "performIndexing dynamic raw data for package " + packageName
+                        + " took time: " + (System.currentTimeMillis() - dynamicStartTime));
+            }
         }
 
         return mIndexData;
@@ -125,6 +131,38 @@ public class PreIndexDataCollector {
         } catch (PackageManager.NameNotFoundException e) {
             Log.w(TAG, "Could not create context for " + packageName + ": "
                     + Log.getStackTraceString(e));
+        }
+    }
+
+    /**
+     * Adds the provider's dynamic_indexables_raw rows. Providers that do not serve the path
+     * answer with an exception: they have no dynamic rows. No cursor (the provider's default, or
+     * a provider that died) or any other failure keeps the provider's rows from the previous
+     * session, so a hiccup does not empty them.
+     */
+    private void addDynamicIndexablesFromRemoteProvider(String packageName, String authority) {
+        try {
+            final Context context = mContext.createPackageContext(packageName, 0);
+            final Cursor cursor = context.getContentResolver().query(
+                    buildUriForDynamicRawData(authority),
+                    SearchIndexablesContract.INDEXABLES_RAW_COLUMNS, null, null, null);
+            if (cursor == null) {
+                Log.d(TAG, "No dynamic raw data cursor from " + authority);
+                mIndexData.addDynamicDataFailure(authority);
+                return;
+            }
+            mIndexData.addDynamicDataToUpdate(authority,
+                    readRawData(context, packageName, cursor));
+        } catch (UnsupportedOperationException | IllegalArgumentException
+                | SecurityException e) {
+            Log.d(TAG, "No dynamic raw data from " + authority + ": " + e);
+            mIndexData.addDynamicDataToUpdate(authority, Collections.emptyList());
+        } catch (PackageManager.NameNotFoundException e) {
+            Log.w(TAG, "Could not create context for " + packageName + ": " + e);
+            mIndexData.addDynamicDataToUpdate(authority, Collections.emptyList());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not read dynamic raw data from " + authority, e);
+            mIndexData.addDynamicDataFailure(authority);
         }
     }
 
@@ -168,7 +206,9 @@ public class PreIndexDataCollector {
         final List<String> keys =
                 getNonIndexablesKeysFromRemoteProvider(packageName, authority);
 
-        if (keys != null && !keys.isEmpty()) {
+        // Record successful empty responses too so previously disabled rows are re-enabled
+        // once their keys leave the provider's non-indexable list; failed queries return null.
+        if (keys != null) {
             Set<String> keySet = new ArraySet<>();
             keySet.addAll(keys);
             mIndexData.addNonIndexableKeysForAuthority(authority, keySet);
@@ -187,7 +227,7 @@ public class PreIndexDataCollector {
         } catch (PackageManager.NameNotFoundException e) {
             Log.w(TAG, "Could not create context for " + packageName + ": "
                     + Log.getStackTraceString(e));
-            return EMPTY_LIST;
+            return null;
         }
     }
 
@@ -199,6 +239,12 @@ public class PreIndexDataCollector {
     private Uri buildUriForRawData(String authority) {
         return Uri.parse("content://" + authority + "/" +
                 SearchIndexablesContract.INDEXABLES_RAW_PATH);
+    }
+
+    @VisibleForTesting
+    Uri buildUriForDynamicRawData(String authority) {
+        return Uri.parse("content://" + authority + "/" +
+                SearchIndexablesContract.DYNAMIC_INDEXABLES_RAW_PATH);
     }
 
     private Uri buildUriForNonIndexableKeys(String authority) {
@@ -216,13 +262,18 @@ public class PreIndexDataCollector {
             Uri uri, String[] projection) {
         final ContentResolver resolver = packageContext.getContentResolver();
         final Cursor cursor = resolver.query(uri, projection, null, null, null);
-        List<SearchIndexableRaw> rawData = new ArrayList<>();
 
         if (cursor == null) {
             Log.w(TAG, "Cannot add index data for Uri: " + uri.toString());
-            return rawData;
+            return new ArrayList<>();
         }
+        return readRawData(packageContext, packageName, cursor);
+    }
 
+    /** Reads and closes a cursor of {@link SearchIndexablesContract#INDEXABLES_RAW_COLUMNS}. */
+    private static List<SearchIndexableRaw> readRawData(Context packageContext,
+            String packageName, Cursor cursor) {
+        List<SearchIndexableRaw> rawData = new ArrayList<>();
         try {
             final int count = cursor.getCount();
             if (count > 0) {
@@ -308,14 +359,20 @@ public class PreIndexDataCollector {
             String[] projection) {
 
         final ContentResolver resolver = packageContext.getContentResolver();
-        final Cursor cursor = resolver.query(uri, projection, null, null, null);
-        final List<String> result = new ArrayList<>();
+        final Cursor cursor;
+        try {
+            cursor = resolver.query(uri, projection, null, null, null);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Could not query non-indexable keys for Uri: " + uri, e);
+            return null;
+        }
 
         if (cursor == null) {
             Log.w(TAG, "Cannot add index data for Uri: " + uri.toString());
-            return result;
+            return null;
         }
 
+        final List<String> result = new ArrayList<>();
         try {
             final int count = cursor.getCount();
             if (count > 0) {

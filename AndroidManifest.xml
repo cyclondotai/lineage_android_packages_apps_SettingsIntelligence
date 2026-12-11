@@ -56,5 +56,12 @@
             </intent-filter>
         </activity>
 
+        <!-- Read-only Settings search for the system and privileged apps; the provider checks
+             its callers (SettingsSearchProvider#enforceCaller). -->
+        <provider
+            android:name=".search.provider.SettingsSearchProvider"
+            android:authorities="com.android.settings.intelligence.search"
+            android:exported="true" />
+
     </application>
 </manifest>
